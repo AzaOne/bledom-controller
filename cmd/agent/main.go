@@ -2,6 +2,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -9,17 +10,15 @@ import (
 
 	"bledom-controller/internal/agent"
 	"bledom-controller/internal/config"
-)
-
-// These variables are populated during the build process using -ldflags.
-var (
-	version = "dev"
-	commit  = "none"
-	date    = "unknown"
+	"bledom-controller/internal/version"
 )
 
 func main() {
-	log.Printf("[Main] Starting BLEDOM Controller (Version: %s, Commit: %s, Built: %s)", version, commit, date)
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println(version.String())
+		return
+	}
+	log.Printf("[Main] Starting BLEDOM Controller (%s)", version.String())
 
 	configPath := "./config.json"
 	cfg, err := config.Load(configPath)

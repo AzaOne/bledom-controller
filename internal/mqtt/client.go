@@ -12,6 +12,7 @@ import (
 
 	"bledom-controller/internal/config"
 	"bledom-controller/internal/core"
+	"bledom-controller/internal/version"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
@@ -222,7 +223,7 @@ func (c *Client) PublishHADiscovery() error {
 			"name":         "BLEDOM Controller",
 			"manufacturer": "AzaOne",
 			"model":        "BLEDOM BLE Agent",
-			"sw_version":   "1.5-mqtt-robust",
+			"sw_version":   version.String(),
 		},
 	}
 

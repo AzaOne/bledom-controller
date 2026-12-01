@@ -35,10 +35,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     else \
         echo "Building from source..."; \
         go run ./internal/server/webassets/cmd/syncweb && \
-        COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown") && \
-        DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') && \
+        VERSION=$(git describe --tags --match '[0-9]*.[0-9]*.[0-9]*' --long --always --dirty 2>/dev/null || echo dev) && \
         CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
-        -ldflags="-s -w -X 'main.commit=${COMMIT}' -X 'main.date=${DATE}'" \
+        -ldflags="-s -w -X 'bledom-controller/internal/version.description=${VERSION}'" \
         -o /app/bledom-controller \
         ./cmd/agent/main.go && \
         chmod 0755 /app/bledom-controller; \
