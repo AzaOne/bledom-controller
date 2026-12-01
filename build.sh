@@ -1,45 +1,25 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
 
-set -e
+unformatted=$(gofmt -l cmd internal)
+if [[ -n "$unformatted" ]]; then
+  printf 'Go files need formatting:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
 
-APP_NAME="bledom-controller"
-
-OUTPUT_DIR="build"
-MAIN_GO_FILE="./cmd/agent/main.go"
-
-TARGETS=(
-    "linux/amd64"
-    "linux/arm64"
-)
-
-echo "Starting build for ${APP_NAME}..."
-
-echo "Syncing embedded web assets..."
+go mod verify
 go run ./internal/server/webassets/cmd/syncweb
+go vet ./...
+CGO_ENABLED=1 go test -race ./...
 
-
-COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "dev")
-
-# This creates a string like: -X 'main.version=v1.0' -X 'main.commit=a1b2c3d' ...
-LDFLAGS_STRING="-s -w -X 'main.version=${VERSION}' -X 'main.commit=${COMMIT}' -X 'main.date=${DATE}'"
-
-rm -rf ${OUTPUT_DIR}
-mkdir -p ${OUTPUT_DIR}
-
-for target in "${TARGETS[@]}"; do
-    IFS='/' read -r GOOS GOARCH <<< "$target"
-
-    echo "Building for ${GOOS}/${GOARCH}..."
-
-    OUTPUT_NAME="${OUTPUT_DIR}/${APP_NAME}-${GOOS}-${GOARCH}"
-    CGO_ENABLED=0 GOOS=${GOOS} GOARCH=${GOARCH} go build \
-        -v \
-        -ldflags="${LDFLAGS_STRING}" \
-        -o ${OUTPUT_NAME} \
-        ${MAIN_GO_FILE}
+version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+mkdir -p build
+for arch in amd64 arm64; do
+  printf 'Building bledom-controller for linux/%s\n' "$arch"
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X 'main.version=$version' -X 'main.commit=$commit' -X 'main.date=$date_utc'" \
+    -o "build/bledom-controller-linux-$arch" ./cmd/agent
 done
-
-echo "Build complete. Binaries are in the '${OUTPUT_DIR}' directory."
-ls -lh ${OUTPUT_DIR}

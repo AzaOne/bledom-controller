@@ -151,7 +151,7 @@ If you prefer to run the agent without Docker:
       - **Arch Linux:** `sudo pacman -S bluez dbus`
 
 2.  **Run the build script:**
-    The script will build binaries for multiple platforms and place them in the `build/` directory.
+    Local builds and CI use the same script. It checks Go formatting, verifies module checksums, syncs the embedded UI, runs `go vet` and race-enabled tests, then writes Linux amd64 and arm64 binaries to `build/`. The race detector requires a C compiler on the build host.
     ```sh
     ./build.sh
     ```
