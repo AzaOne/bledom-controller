@@ -5,6 +5,8 @@ import "sync"
 // State holds the single source of truth for the device.
 type State struct {
 	mu             sync.RWMutex
+	snapshotGate   sync.RWMutex
+	Session        uint64
 	IsConnected    bool
 	RSSI           int16
 	Power          bool
@@ -33,7 +35,7 @@ func (s *State) Clone() State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return State{
-		IsConnected:    s.IsConnected,
+		Session: s.Session, IsConnected: s.IsConnected,
 		RSSI:           s.RSSI,
 		Power:          s.Power,
 		ColorR:         s.ColorR,
@@ -49,6 +51,9 @@ func (s *State) Clone() State {
 func (s *State) SetConnection(connected bool, rssi int16) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if connected && !s.IsConnected {
+		s.Session++
+	}
 	s.IsConnected = connected
 	s.RSSI = rssi
 }
@@ -88,4 +93,12 @@ func (s *State) SetRunningPattern(pattern string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.RunningPattern = pattern
+}
+
+// BeginLightUpdate prevents MQTT readers from observing an unfinished compound command.
+func (s *State) BeginLightUpdate() func() { s.snapshotGate.Lock(); return s.snapshotGate.Unlock }
+func (s *State) LightSnapshot() State {
+	s.snapshotGate.RLock()
+	defer s.snapshotGate.RUnlock()
+	return s.Clone()
 }

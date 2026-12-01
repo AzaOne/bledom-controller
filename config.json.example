@@ -27,6 +27,7 @@
     "password": "",
     "client_id": "bledom-controller",
     "topic_prefix": "bledom",
+    "device_id": "strip",
     "ha_discovery_enabled": true,
     "ha_discovery_prefix": "homeassistant"
   },

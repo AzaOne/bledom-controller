@@ -6,6 +6,7 @@ import "sync"
 type EventType string
 
 const (
+	LightUpdateCompleted EventType = "LightUpdateCompleted"
 	StateChangedEvent    EventType = "StateChanged"
 	DeviceConnectedEvent EventType = "DeviceConnected"
 	PatternChangedEvent  EventType = "PatternChanged"
@@ -15,8 +16,9 @@ const (
 
 // Event is the envelope for all system events.
 type Event struct {
-	Type    EventType
-	Payload interface{}
+	Intermediate bool
+	Type         EventType
+	Payload      interface{}
 }
 
 // Subscriber is a channel that receives events.

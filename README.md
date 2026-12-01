@@ -85,12 +85,23 @@ The scheduler uses standard cron syntax to automate tasks.
     - `pattern [filename.lua]`: Runs a specific Lua pattern file. Example: `pattern sunrise.lua`.
     - `lua [lua_code]`: Executes a single line of Lua code. Example: `lua set_color(255, 100, 0)`.
 
-### MQTT & Home Assistant Integration
-The controller fully supports MQTT for both command and state updates. 
+### MQTT and Home Assistant
 
-- **Auto-Discovery:** By default, Home Assistant Auto-Discovery is enabled in `config.json`. Once connected, the BLEDOM strip will appear in Home Assistant as an RGB light, complete with effect support (Lua patterns).
-- **State & Control:** You can manually publish JSON payloads to control the device using your configured `topic_prefix` (e.g., `bledom/light/bledom-controller/set`).
-- **WebSockets:** All state changes—whether triggered by MQTT, the UI, or Lua scripts—are instantly broadcasted to all connected WebSockets and published back to the MQTT state topic.
+The default device topic is `bledom/strip`. Customize its two segments with `mqtt.topic_prefix` and `mqtt.device_id`. Subscribe to the device topic for the retained JSON snapshot of the agent's cached state. Send an empty JSON object to `bledom/strip/get` to republish it.
+
+Stop the old agent and migrate automations to **bledom/strip/set** before starting the new version. Publish commands without retain. A single payload may combine power-on, color, brightness and effect. Send power-off on its own.
+
+| Old command under bledom/ | New JSON payload |
+|---|---|
+| power/set | `{"state":"ON"}` or `{"state":"OFF"}` |
+| brightness/set | `{"brightness":65}` |
+| color/set | `{"color":{"r":255,"g":120,"b":0}}` |
+| pattern/run | `{"effect":"sunrise.lua"}` |
+| pattern/stop | `{"effect":"IDLE"}` |
+
+Clear obsolete retained messages by publishing an empty retained payload to each previously used topic under the old prefix: `power/state`, `brightness/state`, `color/state`, `color/state/hex`, `pattern/state`, `availability`, `connection`, and any of the five command topics above that held retained commands. Keep the existing client ID and discovery prefix to retain the Home Assistant entity.
+
+Subscribe to `bledom/bridge/devices` for capabilities, `bledom/bridge/state` for agent availability and `bledom/strip/availability` for Bluetooth availability. Send `{}` to `bledom/bridge/request/info` and subscribe to `bledom/bridge/response/info` for the protocol version and device count.
 
 ### Profiling (pprof)
 If `server.enable_pprof` is enabled, the agent exposes profiling endpoints:

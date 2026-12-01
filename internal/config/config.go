@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -29,6 +30,7 @@ type BLEConfig struct {
 
 // MQTTConfig - налаштування MQTT та Home Assistant Discovery
 type MQTTConfig struct {
+	DeviceID           string `json:"device_id"`
 	Enabled            bool   `json:"enabled"`
 	Broker             string `json:"broker"` // tcp://IP:PORT
 	Username           string `json:"username"`
@@ -148,6 +150,9 @@ func (c *Config) setDefaults() {
 	if c.MQTT.ClientID == "" {
 		c.MQTT.ClientID = "bledom-controller"
 	}
+	if c.MQTT.DeviceID == "" {
+		c.MQTT.DeviceID = "strip"
+	}
 	if c.MQTT.TopicPrefix == "" {
 		c.MQTT.TopicPrefix = "bledom"
 	}
@@ -158,6 +163,9 @@ func (c *Config) setDefaults() {
 
 func (c *Config) validate() error {
 	// Валідація критичних помилок
+	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(c.MQTT.DeviceID) || c.MQTT.DeviceID == "bridge" {
+		return fmt.Errorf("invalid mqtt.device_id")
+	}
 	if c.BLE.RateLimit <= 0 {
 		// Хоча ми ставимо дефолт, якщо користувач явно ввів мінус - це помилка або корекція
 		return fmt.Errorf("config error: 'command_rate_limit' must be positive")

@@ -177,6 +177,7 @@ func (a *Agent) listenEvents() {
 				if payload, ok := event.Payload.(map[string]interface{}); ok {
 					if pattern, ok := payload["running"].(string); ok {
 						a.state.SetRunningPattern(pattern)
+						a.eventBus.Publish(core.Event{Type: core.StateChangedEvent, Payload: map[string]interface{}{"running": pattern}})
 
 						if pattern == "" {
 							log.Println("[Agent] Pattern finished. Syncing final state.")
@@ -190,11 +191,28 @@ func (a *Agent) listenEvents() {
 }
 
 func (a *Agent) handleCommand(cmd core.Command) {
+	a.applyCommand(cmd, false)
+}
+func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 	log.Printf("[Agent] Handling command: %s with payload: %v", cmd.Type, cmd.Payload)
 
 	currentState := a.state.Clone()
 
 	switch cmd.Type {
+	case "mqttLight":
+		if session, ok := cmd.Payload["session"].(uint64); !ok || !currentState.IsConnected || session != currentState.Session {
+			return
+		}
+		steps, ok := cmd.Payload["steps"].([]core.Command)
+		if !ok {
+			return
+		}
+		finish := a.state.BeginLightUpdate()
+		for _, step := range steps {
+			a.applyCommand(step, true)
+		}
+		finish()
+		a.eventBus.Publish(core.Event{Type: core.LightUpdateCompleted})
 	case core.CmdSetPower:
 		isOn := false
 		if b, ok := cmd.Payload["isOn"].(bool); ok {
@@ -210,7 +228,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 
 		a.state.SetPower(isOn)
 		a.bleController.SetPower(isOn)
-		a.eventBus.Publish(core.Event{Type: core.PowerChangedEvent, Payload: map[string]interface{}{"isOn": isOn}})
+		a.eventBus.Publish(core.Event{Intermediate: intermediate, Type: core.PowerChangedEvent, Payload: map[string]interface{}{"isOn": isOn}})
 
 	case core.CmdSetColor:
 		r := 0
@@ -237,7 +255,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 		a.bleController.SetColor(r, g, b)
 
 		hex := fmt.Sprintf("#%02X%02X%02X", r, g, b)
-		a.eventBus.Publish(core.Event{
+		a.eventBus.Publish(core.Event{Intermediate: intermediate,
 			Type: core.ColorChangedEvent,
 			Payload: map[string]interface{}{
 				"r": r, "g": g, "b": b, "hex": hex,
@@ -251,7 +269,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 		}
 		a.state.SetBrightness(val)
 		a.bleController.SetBrightness(val)
-		a.eventBus.Publish(core.Event{Type: core.StateChangedEvent, Payload: map[string]interface{}{"brightness": val}})
+		a.eventBus.Publish(core.Event{Intermediate: intermediate, Type: core.StateChangedEvent, Payload: map[string]interface{}{"brightness": val}})
 
 	case core.CmdSetSpeed:
 		val := 50
@@ -384,6 +402,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 			if err := a.luaEngine.SavePatternCode(name, code); err != nil {
 				log.Printf("[Agent] Error saving pattern '%s': %v", name, err)
 			} else {
+				a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
 				patterns, _ := a.luaEngine.GetPatternList()
 				if a.server != nil && a.server.Hub != nil {
 					a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))
@@ -396,6 +415,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 			if err := a.luaEngine.DeletePattern(name); err != nil {
 				log.Printf("[Agent] Error deleting pattern '%s': %v", name, err)
 			} else {
+				a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
 				patterns, _ := a.luaEngine.GetPatternList()
 				if a.server != nil && a.server.Hub != nil {
 					a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))

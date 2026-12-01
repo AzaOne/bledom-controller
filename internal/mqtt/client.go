@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strconv"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"bledom-controller/internal/config"
@@ -17,9 +18,12 @@ import (
 
 // Client handles communication with an MQTT broker.
 type Client struct {
-	client mqtt.Client
-	cfg    *config.Config
-	prefix string
+	client     mqtt.Client
+	cfg        *config.Config
+	prefix     string
+	generation atomic.Uint64
+	inbox      chan packet
+	done       chan struct{}
 
 	eventBus        *core.EventBus
 	commandChannel  core.CommandChannel
@@ -58,14 +62,14 @@ func NewClient(cfg *config.Config, eb *core.EventBus, st *core.State, cmdChan co
 	opts.SetConnectRetryInterval(5 * time.Second)
 
 	// OrderMatters: false improves throughput by not blocking message processing order
-	opts.SetOrderMatters(false)
+	opts.SetOrderMatters(true)
 
 	// LWT (Last Will and Testament): Message broker sends if we disconnect unexpectedly
-	opts.SetWill(prefix+"/availability", "offline", 1, true)
+	opts.SetWill(prefix+"/bridge/state", `{"state":"offline"}`, 1, true)
 
 	c := &Client{
-		cfg:             cfg,
-		prefix:          prefix,
+		cfg:    cfg,
+		prefix: prefix, inbox: make(chan packet, 64), done: make(chan struct{}),
 		eventBus:        eb,
 		state:           st,
 		commandChannel:  cmdChan,
@@ -86,6 +90,7 @@ func NewClient(cfg *config.Config, eb *core.EventBus, st *core.State, cmdChan co
 
 	// Subscribe to internal events
 	go c.listenEvents()
+	go c.worker()
 
 	return c
 }
@@ -101,81 +106,27 @@ func (c *Client) listenEvents() {
 		core.DeviceConnectedEvent,
 		core.PatternChangedEvent,
 		core.PowerChangedEvent,
-		core.ColorChangedEvent,
+		core.ColorChangedEvent, core.LightUpdateCompleted, "CatalogChanged",
 	)
 
-	for event := range sub {
-		switch event.Type {
-		case core.DeviceConnectedEvent:
-			if payload, ok := event.Payload.(map[string]interface{}); ok {
-				if connected, ok := payload["connected"].(bool); ok {
-					statusStr := "disconnected"
-					if connected {
-						statusStr = "connected"
-					}
-					c.Publish("connection", statusStr, true)
-
-					if connected {
-						if rssi, ok := payload["rssi"].(int16); ok {
-							c.Publish("rssi", rssi, false)
-						}
-					}
+	for {
+		select {
+		case <-c.done:
+			return
+		case e := <-sub:
+			if e.Intermediate {
+				continue
+			}
+			if e.Type == core.DeviceConnectedEvent {
+				if p, ok := e.Payload.(map[string]interface{}); ok {
+					online, _ := p["connected"].(bool)
+					c.availability(online)
 				}
 			}
-		case core.StateChangedEvent:
-			if payload, ok := event.Payload.(map[string]interface{}); ok {
-				if powerIsOn, ok := payload["isOn"].(bool); ok {
-					powerStr := "OFF"
-					if powerIsOn {
-						powerStr = "ON"
-					}
-					c.Publish("power/state", powerStr, true)
-				}
-				if brightness, ok := payload["brightness"].(int); ok {
-					c.Publish("brightness/state", brightness, true)
-				}
-				if r, okR := payload["r"].(int); okR {
-					if g, okG := payload["g"].(int); okG {
-						if b, okB := payload["b"].(int); okB {
-							c.Publish("color/state", fmt.Sprintf("%d,%d,%d", r, g, b), true)
-						}
-					}
-				}
+			if e.Type == "CatalogChanged" {
+				c.catalog()
 			}
-
-		case core.PatternChangedEvent:
-			if payload, ok := event.Payload.(map[string]interface{}); ok {
-				if pattern, ok := payload["running"].(string); ok {
-					state := pattern
-					if state == "" {
-						state = "IDLE"
-					}
-					c.Publish("pattern/state", state, true)
-				}
-			}
-		case core.PowerChangedEvent:
-			if payload, ok := event.Payload.(map[string]interface{}); ok {
-				if powerIsOn, ok := payload["isOn"].(bool); ok {
-					powerStr := "OFF"
-					if powerIsOn {
-						powerStr = "ON"
-					}
-					c.Publish("power/state", powerStr, true)
-				}
-			}
-		case core.ColorChangedEvent:
-			if payload, ok := event.Payload.(map[string]interface{}); ok {
-				if hex, okHex := payload["hex"].(string); okHex {
-					c.Publish("color/state/hex", hex, true)
-				}
-				if r, okR := payload["r"].(int); okR {
-					if g, okG := payload["g"].(int); okG {
-						if b, okB := payload["b"].(int); okB {
-							c.Publish("color/state", fmt.Sprintf("%d,%d,%d", r, g, b), true)
-						}
-					}
-				}
-			}
+			c.snapshot()
 		}
 	}
 }
@@ -199,11 +150,12 @@ func (c *Client) Connect() error {
 
 // Disconnect gracefully closes the MQTT connection, sending an offline status first.
 func (c *Client) Disconnect() {
+	close(c.done)
 	if c.client != nil && c.client.IsConnected() {
 		log.Println("[MQTT] Disconnecting...")
 
 		// 1. Explicitly send offline status before disconnecting
-		token := c.client.Publish(c.prefix+"/availability", 0, true, "offline")
+		token := c.client.Publish(c.prefix+"/bridge/state", 1, true, `{"state":"offline"}`)
 
 		// Wait for publication with timeout
 		if token.WaitTimeout(2 * time.Second) {
@@ -221,61 +173,22 @@ func (c *Client) Disconnect() {
 }
 
 // Publish sends a message to a specific subtopic under the configured prefix.
-func (c *Client) Publish(subtopic string, payload interface{}, retained bool) {
-	if c.client == nil || !c.client.IsConnected() {
-		return
-	}
-
-	topic := fmt.Sprintf("%s/%s", c.prefix, subtopic)
-	msg := fmt.Sprintf("%v", payload)
-
-	token := c.client.Publish(topic, 0, retained, msg)
-	if token.WaitTimeout(5 * time.Second) {
-		if token.Error() != nil {
-			log.Printf("[MQTT] Publish error to %s: %v", topic, token.Error())
-		}
-	} else {
-		log.Printf("[MQTT] Timeout publishing to %s", topic)
-	}
+func (c *Client) Publish(subtopic string, payload interface{}, retained bool) error {
+	return c.publishTopic(c.prefix+"/"+subtopic, fmt.Sprint(payload), retained)
 }
-
-// onConnect is the library callback triggered when the MQTT connection is established.
-func (c *Client) onConnect(client mqtt.Client) {
-	log.Println("[MQTT] Connected to broker.")
-
-	// Topic subscriptions
-	topics := map[string]mqtt.MessageHandler{
-		"power/set":      c.handlePower,
-		"brightness/set": c.handleBrightness,
-		"color/set":      c.handleColor,
-		"pattern/run":    c.handlePatternRun,
-		"pattern/stop":   c.handlePatternStop,
+func (c *Client) publishTopic(topic string, body any, retain bool) error {
+	if !c.client.IsConnectionOpen() {
+		return fmt.Errorf("broker disconnected")
 	}
-
-	for sub, handler := range topics {
-		topic := fmt.Sprintf("%s/%s", c.prefix, sub)
-		if token := client.Subscribe(topic, 1, handler); token.Wait() && token.Error() != nil {
-			log.Printf("[MQTT] Error subscribing to %s: %v", topic, token.Error())
-		} else {
-			log.Printf("[MQTT] Subscribed to %s", topic)
-		}
-	}
-
-	// Send Discovery and Online status
-	go func() {
-		c.Publish("availability", "online", true)
-		if c.cfg.MQTT.HADiscoveryEnabled {
-			c.PublishHADiscovery()
-		}
-		c.publishStateSnapshot()
-	}()
+	return waitToken(c.client.Publish(topic, 1, retain, body))
 }
-
-// PublishHADiscovery sends Home Assistant discovery configuration.
-func (c *Client) PublishHADiscovery() {
-	// Wait a moment to ensure subscriptions are processed
-	time.Sleep(1 * time.Second)
-
+func waitToken(t mqtt.Token) error {
+	if !t.WaitTimeout(5 * time.Second) {
+		return fmt.Errorf("MQTT operation timed out")
+	}
+	return t.Error()
+}
+func (c *Client) PublishHADiscovery() error {
 	patterns := []string{}
 	if c.patternListFunc != nil {
 		if list, err := c.patternListFunc(); err == nil {
@@ -302,39 +215,7 @@ func (c *Client) PublishHADiscovery() {
 		"object_id": safeID,
 		"icon":      "mdi:led-strip",
 
-		// power
-		"command_topic": fmt.Sprintf("%s/power/set", c.prefix),
-		"state_topic":   fmt.Sprintf("%s/power/state", c.prefix),
-
-		// brightness
-		"brightness_command_topic": fmt.Sprintf("%s/brightness/set", c.prefix),
-		"brightness_state_topic":   fmt.Sprintf("%s/brightness/state", c.prefix),
-		"brightness_scale":         100,
-
-		// color
-		"rgb_command_topic": fmt.Sprintf("%s/color/set", c.prefix),
-		"rgb_state_topic":   fmt.Sprintf("%s/color/state", c.prefix),
-
-		// effects
-		"effect_command_topic": fmt.Sprintf("%s/pattern/run", c.prefix),
-		"effect_state_topic":   fmt.Sprintf("%s/pattern/state", c.prefix),
-		"effect_list":          patterns,
-
-		// availability
-		"availability_mode": "all",
-		"availability": []map[string]string{
-			{
-				"topic":                 fmt.Sprintf("%s/availability", c.prefix),
-				"payload_available":     "online",
-				"payload_not_available": "offline",
-			},
-			{
-				"topic":                 fmt.Sprintf("%s/connection", c.prefix),
-				"payload_available":     "connected",
-				"payload_not_available": "disconnected",
-			},
-		},
-
+		"schema": "json", "command_topic": c.prefix + "/" + c.id() + "/set", "state_topic": c.prefix + "/" + c.id(), "brightness": true, "brightness_scale": 100, "supported_color_modes": []string{"rgb"}, "effect": true, "effect_list": append(patterns, "IDLE"), "availability_mode": "all", "availability": []map[string]string{{"topic": c.prefix + "/bridge/state", "value_template": "{{ value_json.state }}"}, {"topic": c.prefix + "/" + c.id() + "/availability", "value_template": "{{ value_json.state }}"}},
 		// device
 		"device": map[string]interface{}{
 			"identifiers":  []string{safeID},
@@ -346,117 +227,226 @@ func (c *Client) PublishHADiscovery() {
 	}
 
 	jsonPayload, _ := json.Marshal(payload)
-	c.client.Publish(discoveryTopic, 0, true, jsonPayload)
-	log.Printf("[MQTT] HA Discovery sent to %s", discoveryTopic)
+	return c.publishTopic(discoveryTopic, jsonPayload, true)
 }
 
-func (c *Client) publishStateSnapshot() {
-	if c.state == nil {
-		return
-	}
-	st := c.state.Clone()
-	powerStr := "OFF"
-	if st.Power {
-		powerStr = "ON"
-	}
-	c.Publish("power/state", powerStr, true)
-	c.Publish("brightness/state", st.Brightness, true)
-	c.Publish("color/state", fmt.Sprintf("%d,%d,%d", st.ColorR, st.ColorG, st.ColorB), true)
-	c.Publish("color/state/hex", fmt.Sprintf("#%02X%02X%02X", st.ColorR, st.ColorG, st.ColorB), true)
-	if st.RunningPattern == "" {
-		c.Publish("pattern/state", "IDLE", true)
-	} else {
-		c.Publish("pattern/state", st.RunningPattern, true)
-	}
+type packet struct {
+	topic, body string
+	session     uint64
 }
 
-// --- Handlers ---
-
-// handlePower processes incoming power toggle commands from MQTT.
-func (c *Client) handlePower(client mqtt.Client, msg mqtt.Message) {
-	payload := strings.ToLower(string(msg.Payload()))
-	var isOn bool
-	switch payload {
-	case "on", "true", "1":
-		isOn = true
-	case "off", "false", "0":
-		isOn = false
-	default:
-		return
+func (c *Client) id() string { return c.cfg.MQTT.DeviceID }
+func (c *Client) json(topic string, v any, retain bool) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
 	}
-
-	c.commandChannel <- core.Command{
-		Type: core.CmdSetPower,
-		Payload: map[string]interface{}{
-			"isOn": isOn,
-		},
-	}
+	return c.Publish(topic, string(b), retain)
 }
-
-// handleBrightness processes incoming brightness level commands from MQTT.
-func (c *Client) handleBrightness(client mqtt.Client, msg mqtt.Message) {
-	payload := string(msg.Payload())
-	val, err := strconv.Atoi(payload)
-	if err == nil {
-		c.commandChannel <- core.Command{
-			Type: core.CmdSetBrightness,
-			Payload: map[string]interface{}{
-				"value": float64(val),
-			},
+func (c *Client) availability(on bool) error {
+	v := "offline"
+	if on {
+		v = "online"
+	}
+	return c.json(c.id()+"/availability", map[string]string{"state": v}, true)
+}
+func (c *Client) snapshot() error {
+	s := c.state.LightSnapshot()
+	power := "OFF"
+	if s.Power {
+		power = "ON"
+	}
+	effect := s.RunningPattern
+	if effect == "" {
+		effect = "IDLE"
+	}
+	return c.json(c.id(), map[string]any{"state": power, "brightness": s.Brightness, "color_mode": "rgb", "color": map[string]int{"r": s.ColorR, "g": s.ColorG, "b": s.ColorB}, "effect": effect}, true)
+}
+func (c *Client) catalog() error {
+	effects, err := c.patternListFunc()
+	if err != nil {
+		return err
+	}
+	err = c.json("bridge/devices", []map[string]any{{"id": c.id(), "topic": c.prefix + "/" + c.id(), "exposes": map[string]any{"state": []string{"ON", "OFF"}, "brightness": []int{1, 100}, "color": map[string]any{"channels": []string{"r", "g", "b"}, "range": []int{0, 255}}, "effect": append(effects, "IDLE")}}}, true)
+	if err == nil && c.cfg.MQTT.HADiscoveryEnabled {
+		return c.PublishHADiscovery()
+	}
+	return err
+}
+func (c *Client) onConnect(client mqtt.Client) {
+	generation := c.generation.Add(1)
+	for c.generation.Load() == generation && client.IsConnectionOpen() {
+		if err := c.initialize(client); err == nil {
+			return
+		} else {
+			log.Printf("[MQTT] initialization failed: %v", err)
+		}
+		select {
+		case <-c.done:
+			return
+		case <-time.After(time.Second):
 		}
 	}
 }
-
-// handleColor processes incoming color change commands (HEX or RGB) from MQTT.
-func (c *Client) handleColor(client mqtt.Client, msg mqtt.Message) {
-	payload := string(msg.Payload())
-
-	var r, g, b int
-	processed := false
-
-	// Parsing logic (HEX or RGB)
-	if strings.HasPrefix(payload, "#") || len(payload) == 6 {
-		cleanHex := strings.TrimPrefix(payload, "#")
-		if _, err := fmt.Sscanf(cleanHex, "%02x%02x%02x", &r, &g, &b); err == nil {
-			processed = true
-		}
-	} else if strings.Contains(payload, ",") {
-		parts := strings.Split(payload, ",")
-		if len(parts) == 3 {
-			r, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-			g, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-			b, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
-			processed = true
-		}
+func (c *Client) initialize(client mqtt.Client) error {
+	topics := map[string]byte{}
+	for _, s := range []string{c.id() + "/set", c.id() + "/get", "bridge/request/info"} {
+		topics[c.prefix+"/"+s] = 1
 	}
-
-	if processed {
-		c.commandChannel <- core.Command{
-			Type: core.CmdSetColor,
-			Payload: map[string]interface{}{
-				"r": float64(r),
-				"g": float64(g),
-				"b": float64(b),
-			},
-		}
+	if c.cfg.MQTT.HADiscoveryEnabled {
+		topics[c.cfg.MQTT.HADiscoveryPrefix+"/status"] = 1
 	}
+	t := client.SubscribeMultiple(topics, func(_ mqtt.Client, m mqtt.Message) {
+		if m.Retained() {
+			return
+		}
+		st := c.state.Clone()
+		if m.Topic() == c.prefix+"/"+c.id()+"/set" && !st.IsConnected {
+			return
+		}
+		select {
+		case c.inbox <- packet{m.Topic(), string(m.Payload()), st.Session}:
+		default:
+			log.Print("[MQTT] inbound queue full")
+		}
+	})
+	if err := waitToken(t); err != nil {
+		return err
+	}
+	if err := c.catalog(); err != nil {
+		return err
+	}
+	if err := c.snapshot(); err != nil {
+		return err
+	}
+	if err := c.availability(c.state.Clone().IsConnected); err != nil {
+		return err
+	}
+	return c.Publish("bridge/state", `{"state":"online"}`, true)
 }
-
-// handlePatternRun processes incoming Lua pattern execution commands from MQTT.
-func (c *Client) handlePatternRun(client mqtt.Client, msg mqtt.Message) {
-	name := string(msg.Payload())
-	c.commandChannel <- core.Command{
-		Type: core.CmdRunPattern,
-		Payload: map[string]interface{}{
-			"name": name,
-		},
+func (c *Client) decode(body string) (map[string]core.Command, error) {
+	var p map[string]any
+	bad := fmt.Errorf("invalid MQTT light command")
+	if json.Unmarshal([]byte(body), &p) != nil || len(p) == 0 {
+		return nil, bad
 	}
+	out := map[string]core.Command{}
+	number := func(v any, min, max int) bool {
+		n, ok := v.(float64)
+		return ok && n >= float64(min) && n <= float64(max) && n == float64(int(n))
+	}
+	for k, v := range p {
+		var cmd core.Command
+		switch k {
+		case "state":
+			if v != "ON" && (v != "OFF" || len(p) != 1) {
+				return nil, bad
+			}
+			cmd = core.Command{Type: core.CmdSetPower, Payload: map[string]any{"isOn": v == "ON"}}
+		case "brightness":
+			if !number(v, 1, 100) {
+				return nil, bad
+			}
+			cmd = core.Command{Type: core.CmdSetBrightness, Payload: map[string]any{"value": v}}
+		case "color":
+			rgb, ok := v.(map[string]any)
+			if !ok || len(rgb) != 3 {
+				return nil, bad
+			}
+			for _, key := range []string{"r", "g", "b"} {
+				if !number(rgb[key], 0, 255) {
+					return nil, bad
+				}
+			}
+			cmd = core.Command{Type: core.CmdSetColor, Payload: rgb}
+		case "effect":
+			name, ok := v.(string)
+			if !ok {
+				return nil, bad
+			}
+			cmd.Type = core.CmdStopPattern
+			if name != "IDLE" {
+				names, _ := c.patternListFunc()
+				if !slices.Contains(names, name) {
+					return nil, bad
+				}
+				cmd = core.Command{Type: core.CmdRunPattern, Payload: map[string]any{"name": name}}
+			}
+		default:
+			return nil, bad
+		}
+		out[k] = cmd
+	}
+	return out, nil
 }
-
-// handlePatternStop processes incoming Lua pattern stop commands from MQTT.
-func (c *Client) handlePatternStop(client mqtt.Client, msg mqtt.Message) {
-	c.commandChannel <- core.Command{
-		Type:    core.CmdStopPattern,
-		Payload: nil,
+func (c *Client) worker() {
+	pending := map[string]core.Command{}
+	var session uint64
+	var deadline <-chan time.Time
+	send := func(fields map[string]core.Command) {
+		st := c.state.Clone()
+		if len(fields) == 0 || !st.IsConnected || st.Session != session {
+			return
+		}
+		var steps []core.Command
+		for _, k := range []string{"state", "color", "brightness", "effect"} {
+			if cmd, ok := fields[k]; ok {
+				steps = append(steps, cmd)
+			}
+		}
+		select {
+		case c.commandChannel <- core.Command{Type: "mqttLight", Payload: map[string]any{"steps": steps, "session": session}}:
+		case <-c.done:
+		}
+	}
+	flush := func() { send(pending); pending = map[string]core.Command{}; deadline = nil }
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-deadline:
+			flush()
+		case m := <-c.inbox:
+			switch m.topic {
+			case c.prefix + "/" + c.id() + "/set":
+				if m.session != session {
+					flush()
+					session = m.session
+				}
+				fields, err := c.decode(m.body)
+				if err != nil {
+					log.Print(err)
+					continue
+				}
+				_, power := fields["state"]
+				_, effect := fields["effect"]
+				if power || effect {
+					flush()
+					send(fields)
+					continue
+				}
+				for k, v := range fields {
+					pending[k] = v
+				}
+				if deadline == nil {
+					deadline = time.After(50 * time.Millisecond)
+				}
+			case c.cfg.MQTT.HADiscoveryPrefix + "/status":
+				if strings.EqualFold(m.body, "online") {
+					c.catalog()
+					c.snapshot()
+				}
+			default:
+				var req map[string]any
+				if json.Unmarshal([]byte(m.body), &req) != nil || req == nil || len(req) > 0 {
+					continue
+				}
+				if m.topic == c.prefix+"/"+c.id()+"/get" {
+					c.snapshot()
+				} else {
+					c.json("bridge/response/info", map[string]any{"version": 1, "state": "online", "device_count": 1}, false)
+				}
+			}
+		}
 	}
 }
