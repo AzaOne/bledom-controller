@@ -208,7 +208,10 @@ func (c *Client) PublishHADiscovery() error {
 		return -1
 	}, safeID)
 
-	discoveryTopic := fmt.Sprintf("%s/light/%s/light/config", c.cfg.MQTT.HADiscoveryPrefix, safeID)
+	discoveryPrefix := strings.Trim(c.cfg.MQTT.HADiscoveryPrefix, "/")
+	bridgeID := safeID + "_bridge"
+	deviceID := safeID + "_" + c.id()
+	discoveryTopic := fmt.Sprintf("%s/light/%s/light/config", discoveryPrefix, safeID)
 
 	payload := map[string]interface{}{
 		"name":      "Light",
@@ -219,15 +222,37 @@ func (c *Client) PublishHADiscovery() error {
 		"schema": "json", "command_topic": c.prefix + "/" + c.id() + "/set", "state_topic": c.prefix + "/" + c.id(), "brightness": true, "brightness_scale": 100, "supported_color_modes": []string{"rgb"}, "effect": true, "effect_list": append(patterns, "IDLE"), "availability_mode": "all", "availability": []map[string]string{{"topic": c.prefix + "/bridge/state", "value_template": "{{ value_json.state }}"}, {"topic": c.prefix + "/" + c.id() + "/availability", "value_template": "{{ value_json.state }}"}},
 		// device
 		"device": map[string]interface{}{
-			"identifiers":  []string{safeID},
-			"name":         "BLEDOM Controller",
-			"manufacturer": "AzaOne",
-			"model":        "BLEDOM BLE Agent",
+			"identifiers":  []string{deviceID},
+			"name":         c.id(),
+			"manufacturer": "BLEDOM",
+			"model":        "BLEDOM LED strip",
+			"via_device":   bridgeID,
 			"sw_version":   version.String(),
 		},
 	}
 
-	jsonPayload, _ := json.Marshal(payload)
+	bridgeTopic := fmt.Sprintf("%s/binary_sensor/%s_connection/config", discoveryPrefix, bridgeID)
+	bridge := map[string]any{
+		"name": "Bridge connection", "unique_id": bridgeID + "_connection",
+		"object_id": bridgeID + "_connection", "device_class": "connectivity",
+		"entity_category": "diagnostic", "state_topic": c.prefix + "/bridge/state",
+		"value_template": "{{ value_json.state }}", "payload_on": "online", "payload_off": "offline",
+		"device": map[string]any{
+			"identifiers": []string{bridgeID}, "name": "BLEDOM Controller",
+			"manufacturer": "AzaOne", "model": "BLEDOM BLE Agent", "sw_version": version.String(),
+		},
+	}
+	bridgePayload, err := json.Marshal(bridge)
+	if err != nil {
+		return err
+	}
+	if err := c.publishTopic(bridgeTopic, bridgePayload, true); err != nil {
+		return err
+	}
+	jsonPayload, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
 	return c.publishTopic(discoveryTopic, jsonPayload, true)
 }
 

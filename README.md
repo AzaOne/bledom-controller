@@ -87,6 +87,8 @@ The scheduler uses standard cron syntax to automate tasks.
 
 ### MQTT and Home Assistant
 
+Home Assistant discovery creates a separate BLEDOM Controller bridge device with a connection diagnostic, then links the LED strip device to it using `via_device`. The existing light entity unique ID is retained.
+
 The default device topic is `bledom/strip`. Customize its two segments with `mqtt.topic_prefix` and `mqtt.device_id`. Subscribe to the device topic for the retained JSON snapshot of the agent's cached state. Send an empty JSON object to `bledom/strip/get` to republish it.
 
 Stop the old agent and migrate automations to **bledom/strip/set** before starting the new version. Publish commands without retain. A single payload may combine power-on, color, brightness and effect. Send power-off on its own.
