@@ -156,7 +156,7 @@ If you prefer to run the agent without Docker:
     ./build.sh
     ```
 
-Run `./build/bledom-controller-linux-amd64 --version` to print the embedded Git description. Use numeric release tags in `MAJOR.MINOR.PATCH` format, for example `1.2.3`. Before the first matching tag, the description uses the abbreviated commit hash. The description includes the distance from the tag, the commit hash and a `-dirty` suffix for tracked working-tree changes.
+Run `./build/bledom-controller-linux-amd64 --version` to print the embedded Git description. Release tags follow the `MAJOR.MINOR.PATCH` format without a `v` prefix, for example `0.1.16`. Create a tag and push it with `git tag 0.1.16` and `git push origin 0.1.16`. The build embeds the latest matching tag, commit distance, abbreviated commit hash and a `-dirty` suffix when tracked files have changes. Before the first numeric release tag, the version falls back to the abbreviated commit hash.
 
 3.  **Run the agent:**
     The binary includes the web UI. Keep the `patterns/` directory in the working directory if you want the default pattern path to work unchanged. If a local `web/` directory is present, it is used as a live override for frontend development.
