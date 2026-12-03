@@ -3,16 +3,15 @@ package agent
 import (
 	"bledom-controller/internal/ble"
 	"bledom-controller/internal/core"
-	"context"
+
 	"testing"
 	"time"
 )
 
 func TestCompoundLightUpdate(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+
 	a := Agent{state: core.NewState(), eventBus: core.NewEventBus()}
-	a.bleController = ble.NewController(ctx, a.eventBus, nil, time.Second, time.Second, time.Second, time.Second, 10, 1)
+	a.bleController = ble.NewController(a.eventBus, nil, time.Second, time.Second, time.Second, time.Second, 10, 1)
 	a.state.SetConnection(true, 0)
 	session := a.state.Clone().Session
 	events := a.eventBus.Subscribe(core.PowerChangedEvent, core.StateChangedEvent, core.LightUpdateCompleted)

@@ -37,11 +37,12 @@ type State struct {
 
 // Controller manages the BLE connection, command queueing, and state tracking.
 type Controller struct {
-	characteristic bluetooth.DeviceCharacteristic
-	heartbeatChar  bluetooth.DeviceCharacteristic
+	sessionMu     sync.RWMutex
+	session       *writeSession
+	heartbeatChar bluetooth.DeviceCharacteristic
 
 	disconnectChan chan struct{}
-	commandChan    chan []byte
+	queueSize      int
 
 	deviceNames           []string
 	bleServiceUUID        bluetooth.UUID
@@ -58,13 +59,12 @@ type Controller struct {
 	state   State
 	stateMu sync.RWMutex
 
-	unsupportedWriteOnce         sync.Once
 	unsupportedHeartbeatReadOnce sync.Once
 	unsupportedDisconnectOnce    sync.Once
 }
 
 // NewController creates and initializes a new BLE controller with the provided parameters.
-func NewController(ctx context.Context, eb *core.EventBus, deviceNames []string, scanTimeout, connectTimeout, heartbeatInterval, retryDelay time.Duration, commandRateLimitRate float64, commandRateLimitBurst int) *Controller {
+func NewController(eb *core.EventBus, deviceNames []string, scanTimeout, connectTimeout, heartbeatInterval, retryDelay time.Duration, commandRateLimitRate float64, commandRateLimitBurst int) *Controller {
 	serviceUUID, _ := bluetooth.ParseUUID(defaultServiceUUIDStr)
 	characteristicUUID, _ := bluetooth.ParseUUID(defaultCharacteristicUUIDStr)
 
@@ -76,7 +76,7 @@ func NewController(ctx context.Context, eb *core.EventBus, deviceNames []string,
 		bleConnectTimeout:     connectTimeout,
 		bleHeartbeatInterval:  heartbeatInterval,
 		bleRetryDelay:         retryDelay,
-		commandChan:           make(chan []byte, commandRateLimitBurst*2),
+		queueSize:             commandRateLimitBurst * 2,
 		disconnectChan:        make(chan struct{}, 1),
 		bleCommandLimiter:     rate.NewLimiter(rate.Limit(commandRateLimitRate), commandRateLimitBurst),
 		eventBus:              eb,
@@ -92,7 +92,6 @@ func NewController(ctx context.Context, eb *core.EventBus, deviceNames []string,
 		},
 	}
 
-	go c.commandWriterLoop(ctx)
 	return c
 }
 
@@ -105,43 +104,15 @@ func (c *Controller) GetState() State {
 
 // Write enqueues a raw byte command to be sent to the device.
 func (c *Controller) Write(payload []byte) {
-	select {
-	case c.commandChan <- payload:
-	default:
-		log.Printf("[BLE] Warning: Command queue full, dropping command: %x", payload)
-	}
+	c.enqueue(orderedCommand, payload)
 }
 
-// commandWriterLoop is a background worker that processes and writes commands to the BLE characteristic.
-func (c *Controller) commandWriterLoop(ctx context.Context) {
-	log.Println("[BLE] Command writer loop started.")
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case payload := <-c.commandChan:
-			if err := c.bleCommandLimiter.Wait(ctx); err != nil {
-				return
-			}
-
-			if c.characteristic.UUID() == (bluetooth.UUID{}) {
-				continue
-			}
-
-			_, err := c.characteristic.WriteWithoutResponse(payload)
-			if err != nil {
-				if isUnsupportedWrite(err) {
-					c.unsupportedWriteOnce.Do(func() {
-						log.Printf("[BLE] Characteristic write is not supported by this device/backend. Temporarily disabling writes and forcing reconnect: %v", err)
-					})
-					c.characteristic = bluetooth.DeviceCharacteristic{}
-					c.signalDisconnect()
-					continue
-				}
-				log.Printf("[BLE] Failed to write to device (assuming disconnected): %v", err)
-				c.signalDisconnect()
-			}
-		}
+func (c *Controller) enqueue(kind frameKind, payload []byte) {
+	c.sessionMu.RLock()
+	session := c.session
+	c.sessionMu.RUnlock()
+	if session != nil {
+		session.enqueue(pendingWrite{kind, payload})
 	}
 }
 
@@ -173,10 +144,6 @@ func isMissingMethodError(err error, method string) bool {
 
 func isUnsupportedHeartbeatRead(err error) bool {
 	return isMissingMethodError(err, "ReadValue")
-}
-
-func isUnsupportedWrite(err error) bool {
-	return isMissingMethodError(err, "WriteValue")
 }
 
 func isUnsupportedDisconnect(err error) bool {
@@ -260,23 +227,22 @@ func (c *Controller) scanForTargetDevice(ctx context.Context) (bluetooth.ScanRes
 	}
 }
 
-func (c *Controller) discoverDeviceCharacteristics(device bluetooth.Device) error {
+func (c *Controller) discoverDeviceCharacteristics(device bluetooth.Device) (bluetooth.DeviceCharacteristic, error) {
 	services, err := device.DiscoverServices([]bluetooth.UUID{c.bleServiceUUID})
 	if err != nil {
-		return err
+		return bluetooth.DeviceCharacteristic{}, err
 	}
 	if len(services) == 0 {
-		return errServiceNotFound
+		return bluetooth.DeviceCharacteristic{}, errServiceNotFound
 	}
 
 	chars, err := services[0].DiscoverCharacteristics([]bluetooth.UUID{c.bleCharacteristicUUID})
 	if err != nil {
-		return err
+		return bluetooth.DeviceCharacteristic{}, err
 	}
 	if len(chars) == 0 {
-		return errCharacteristicNotFound
+		return bluetooth.DeviceCharacteristic{}, errCharacteristicNotFound
 	}
-	c.characteristic = chars[0]
 
 	genericAccessUUID, _ := bluetooth.ParseUUID("00001800-0000-1000-8000-00805f9b34fb")
 	deviceNameUUID, _ := bluetooth.ParseUUID("00002a00-0000-1000-8000-00805f9b34fb")
@@ -288,7 +254,7 @@ func (c *Controller) discoverDeviceCharacteristics(device bluetooth.Device) erro
 		}
 	}
 
-	return nil
+	return chars[0], nil
 }
 
 // publishConnection publishes a connection event to the internal event bus.
@@ -326,7 +292,6 @@ func (c *Controller) Run(ctx context.Context) {
 			default:
 			}
 
-			c.characteristic = bluetooth.DeviceCharacteristic{}
 			c.heartbeatChar = bluetooth.DeviceCharacteristic{}
 
 			log.Println("[BLE] Scanning for BLEDOM device...")
@@ -368,10 +333,10 @@ func (c *Controller) Run(ctx context.Context) {
 			}
 
 			log.Printf("[BLE] Connected to %s", deviceScanResult.LocalName())
-			c.publishConnection(true, deviceScanResult.RSSI)
 
 			discoveryStartedAt := time.Now()
-			if err := c.discoverDeviceCharacteristics(device); err != nil {
+			writeChar, err := c.discoverDeviceCharacteristics(device)
+			if err != nil {
 				log.Printf("[BLE] Service discovery failed: %v", err)
 				c.publishConnection(false, 0)
 				c.safeDisconnect(device)
@@ -382,6 +347,20 @@ func (c *Controller) Run(ctx context.Context) {
 				log.Printf("[BLE] Discovery took %s (connect_timeout=%s)", discoveryElapsed.Round(time.Millisecond), c.bleConnectTimeout)
 			}
 
+			session := newWriteSession(c.queueSize)
+			writerCtx, cancelWriter := context.WithCancel(ctx)
+			writerDone := make(chan struct{})
+			go func() {
+				defer close(writerDone)
+				if err := session.run(writerCtx, c.bleCommandLimiter, writeChar.WriteWithoutResponse); err != nil {
+					log.Printf("[BLE] Write failed: %v", err)
+					c.signalDisconnect()
+				}
+			}()
+			c.sessionMu.Lock()
+			c.session = session
+			c.sessionMu.Unlock()
+			c.publishConnection(true, deviceScanResult.RSSI)
 			log.Println("[BLE] Device is ready.")
 
 			heartbeatTicker := time.NewTicker(c.bleHeartbeatInterval)
@@ -394,6 +373,9 @@ func (c *Controller) Run(ctx context.Context) {
 					if c.heartbeatChar.UUID() != (bluetooth.UUID{}) {
 						_, err := c.heartbeatChar.Read(heartbeatBuffer)
 						if err != nil {
+							if bluezInProgress(err) {
+								continue
+							}
 							if isUnsupportedHeartbeatRead(err) {
 								c.unsupportedHeartbeatReadOnce.Do(func() {
 									log.Printf("[BLE] Heartbeat read is not supported by this device/backend. Disabling heartbeat read checks: %v", err)
@@ -411,19 +393,26 @@ func (c *Controller) Run(ctx context.Context) {
 
 				case <-ctx.Done():
 					log.Println("[BLE] Disconnecting due to shutdown...")
-					c.safeDisconnect(device)
-					return
+					running = false
 				}
 			}
 
 			heartbeatTicker.Stop()
+			c.sessionMu.Lock()
+			c.session = nil
+			c.sessionMu.Unlock()
+			cancelWriter()
+			session.close()
+			<-writerDone
 			c.publishConnection(false, 0)
 
-			c.characteristic = bluetooth.DeviceCharacteristic{}
 			c.heartbeatChar = bluetooth.DeviceCharacteristic{}
 
 			c.safeDisconnect(device)
 
+			if ctx.Err() != nil {
+				return
+			}
 			time.Sleep(c.bleRetryDelay)
 		}
 	}

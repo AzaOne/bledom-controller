@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // ServerConfig - налаштування HTTP сервера
@@ -162,7 +163,9 @@ func (c *Config) setDefaults() {
 }
 
 func (c *Config) validate() error {
-	// Валідація критичних помилок
+	if _, err := c.BLE.Durations(); err != nil {
+		return err
+	}
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(c.MQTT.DeviceID) || c.MQTT.DeviceID == "bridge" {
 		return fmt.Errorf("invalid mqtt.device_id")
 	}
@@ -171,4 +174,26 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config error: 'command_rate_limit' must be positive")
 	}
 	return nil
+}
+
+type Durations struct{ Scan, Connect, Heartbeat, Retry time.Duration }
+
+func (b BLEConfig) Durations() (Durations, error) {
+	var d Durations
+	for _, field := range []struct {
+		name, value string
+		target      *time.Duration
+	}{
+		{"scan_timeout", b.ScanTimeout, &d.Scan},
+		{"connect_timeout", b.ConnectTimeout, &d.Connect},
+		{"heartbeat_interval", b.HeartbeatInterval, &d.Heartbeat},
+		{"retry_delay", b.RetryDelay, &d.Retry},
+	} {
+		value, err := time.ParseDuration(field.value)
+		if err != nil || value <= 0 {
+			return Durations{}, fmt.Errorf("ble.%s must be a positive duration (got %q)", field.name, field.value)
+		}
+		*field.target = value
+	}
+	return d, nil
 }

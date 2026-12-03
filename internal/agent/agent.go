@@ -7,7 +7,6 @@ import (
 	"log"
 	"strconv"
 	"sync"
-	"time"
 
 	"bledom-controller/internal/ble"
 	"bledom-controller/internal/config"
@@ -38,6 +37,10 @@ type Agent struct {
 
 // NewAgent creates and initializes a new Agent with the provided configuration.
 func NewAgent(cfg *config.Config) (*Agent, error) {
+	durations, err := cfg.BLE.Durations()
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	a := &Agent{
@@ -49,20 +52,13 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		commandChannel: make(core.CommandChannel, 20),
 	}
 
-	// Bluetooth configuration
-	bleScanTimeout, _ := time.ParseDuration(cfg.BLE.ScanTimeout)
-	bleConnectTimeout, _ := time.ParseDuration(cfg.BLE.ConnectTimeout)
-	bleHeartbeatInterval, _ := time.ParseDuration(cfg.BLE.HeartbeatInterval)
-	bleRetryDelay, _ := time.ParseDuration(cfg.BLE.RetryDelay)
-
 	a.bleController = ble.NewController(
-		ctx,
 		a.eventBus,
 		cfg.BLE.DeviceNames,
-		bleScanTimeout,
-		bleConnectTimeout,
-		bleHeartbeatInterval,
-		bleRetryDelay,
+		durations.Scan,
+		durations.Connect,
+		durations.Heartbeat,
+		durations.Retry,
 		cfg.BLE.RateLimit,
 		cfg.BLE.RateBurst,
 	)

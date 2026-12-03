@@ -21,7 +21,7 @@ func (c *Controller) SetColor(r, g, b int) {
 	c.state.R, c.state.G, c.state.B = r, g, b
 	c.stateMu.Unlock()
 
-	c.Write([]byte{0x7E, 0x07, 0x05, 0x03, byte(r), byte(g), byte(b), 0x10, 0xEF})
+	c.enqueue(colorFrame, []byte{0x7E, 0x07, 0x05, 0x03, byte(r), byte(g), byte(b), 0x10, 0xEF})
 }
 
 // SetBrightness builds and sends the brightness command.
@@ -30,7 +30,7 @@ func (c *Controller) SetBrightness(val int) {
 	c.state.Brightness = val
 	c.stateMu.Unlock()
 
-	c.Write([]byte{0x7E, 0x04, 0x01, byte(val), 0xFF, 0xFF, 0xFF, 0x00, 0xEF})
+	c.enqueue(brightnessFrame, []byte{0x7E, 0x04, 0x01, byte(val), 0xFF, 0xFF, 0xFF, 0x00, 0xEF})
 }
 
 // SetSpeed builds and sends the effect speed command.
