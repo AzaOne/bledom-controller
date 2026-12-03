@@ -119,7 +119,7 @@ go tool pprof http://<host>:8080/debug/pprof/heap
 
 ## Lua API Reference
 
-You can call these global functions from your Lua scripts.
+Patterns can use base Lua operations, math, string and table functions, and the clock helpers `os.date` and `os.time`. File, process, package and debug APIs are disabled.
 
 #### Core Functions
 - `set_power(boolean)`: Turns the LEDs on (`true`) or off (`false`).

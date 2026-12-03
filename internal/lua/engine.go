@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"bledom-controller/internal/ble"
@@ -17,18 +16,8 @@ import (
 	lua "github.com/yuin/gopher-lua"
 )
 
-// cmdType defines the type of engine command.
-type cmdType int
-
-const (
-	cmdRunFile cmdType = iota
-	cmdRunString
-	cmdStop
-)
-
 // engineCmd represents a command sent to the Lua engine.
 type engineCmd struct {
-	kind cmdType
 	name string
 	code string
 }
@@ -42,7 +31,6 @@ type Engine struct {
 
 	cmdChan  chan engineCmd
 	stopChan chan struct{}
-	wg       sync.WaitGroup
 }
 
 // NewEngine creates a new Lua engine and starts its background worker.
@@ -102,22 +90,11 @@ func (e *Engine) runLoop() {
 
 			cancelCurrent()
 
-			if cmd.kind == cmdStop {
-				continue
-			}
-
 			ctx, cancel := context.WithCancel(context.Background())
 			currentCancel = cancel
 			scriptDone = make(chan struct{})
 
-			go func(cmd engineCmd, ctx context.Context, done chan struct{}) {
-				switch cmd.kind {
-				case cmdRunFile:
-					e.executeFile(cmd.name, cmd.code, ctx, done)
-				case cmdRunString:
-					e.executeString(cmd.name, cmd.code, ctx, done)
-				}
-			}(cmd, ctx, scriptDone)
+			go e.executeString(cmd.name, cmd.code, ctx, scriptDone)
 		}
 	}
 }
@@ -133,23 +110,21 @@ func (e *Engine) StopCurrentPattern() {
 
 // RunPattern prepares and sends a command to execute a Lua script from a file.
 func (e *Engine) RunPattern(name string) {
-	scriptPath, err := e.GetPatternPath(name)
+	code, err := e.GetPatternCode(name)
 	if err != nil {
-		log.Printf("[Lua] Could not get pattern path for '%s': %v", name, err)
+		log.Printf("[Lua] Could not read pattern for '%s': %v", name, err)
 		return
 	}
 
 	e.cmdChan <- engineCmd{
-		kind: cmdRunFile,
 		name: name,
-		code: scriptPath,
+		code: code,
 	}
 }
 
 // ExecuteString prepares and sends a command to execute a one-off Lua command string.
 func (e *Engine) ExecuteString(code string) {
 	e.cmdChan <- engineCmd{
-		kind: cmdRunString,
 		name: "single line command",
 		code: code,
 	}
@@ -161,7 +136,7 @@ func sanitizeFilename(name string) (string, error) {
 		return "", fmt.Errorf("filename must end with .lua")
 	}
 	cleanName := filepath.Base(name)
-	if cleanName == "" || cleanName == ".lua" || strings.Contains(cleanName, "..") {
+	if cleanName != name || cleanName == "" || cleanName == ".lua" || strings.Contains(cleanName, "..") {
 		return "", fmt.Errorf("invalid filename")
 	}
 	return cleanName, nil
@@ -189,7 +164,12 @@ func (e *Engine) GetPatternCode(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	content, err := os.ReadFile(path)
+	root, err := os.OpenRoot(e.patternsDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	content, err := root.ReadFile(filepath.Base(path))
 	if err != nil {
 		return "", err
 	}
@@ -202,7 +182,12 @@ func (e *Engine) SavePatternCode(name, code string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(code), 0644)
+	root, err := os.OpenRoot(e.patternsDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.WriteFile(filepath.Base(path), []byte(code), 0644)
 }
 
 // DeletePattern removes a pattern file by name.
@@ -232,24 +217,9 @@ func (e *Engine) GetPatternList() ([]string, error) {
 	return patterns, nil
 }
 
-// executeFile is an internal wrapper to run a Lua file within the worker's context.
-func (e *Engine) executeFile(name, path string, ctx context.Context, done chan struct{}) {
-	defer close(done)
-	e.execute(name, func(L *lua.LState) error {
-		return L.DoFile(path)
-	}, ctx)
-}
-
 // executeString is an internal wrapper to run a Lua code string within the worker's context.
 func (e *Engine) executeString(name, code string, ctx context.Context, done chan struct{}) {
 	defer close(done)
-	e.execute(name, func(L *lua.LState) error {
-		return L.DoString(code)
-	}, ctx)
-}
-
-// execute is a helper to run Lua code using a fresh state and provided executor function.
-func (e *Engine) execute(name string, executor func(*lua.LState) error, ctx context.Context) {
 	log.Printf("[Lua] Starting pattern '%s'...", name)
 	if e.eventBus != nil {
 		e.eventBus.Publish(core.Event{
@@ -272,16 +242,40 @@ func (e *Engine) execute(name string, executor func(*lua.LState) error, ctx cont
 		}
 	}()
 
-	L := lua.NewState()
+	L := newPatternState()
 	defer L.Close()
 	L.SetContext(ctx)
 	e.registerGoFunctions(L, ctx)
 
-	if err := executor(L); err != nil {
+	if err := L.DoString(code); err != nil {
 		if ctx.Err() == context.Canceled {
 			log.Printf("[Lua] Pattern '%s' execution was canceled.", name)
 		} else {
 			log.Printf("[Lua] Error executing pattern '%s': %v", name, err)
 		}
 	}
+}
+
+// Keep the bundled patterns' time and date helpers while limiting the script environment.
+func newPatternState() *lua.LState {
+	L := lua.NewState(lua.Options{SkipOpenLibs: true})
+	for _, open := range []lua.LGFunction{lua.OpenBase, lua.OpenMath, lua.OpenTable, lua.OpenString, lua.OpenOs} {
+		L.Push(L.NewFunction(open))
+		L.Call(0, 0)
+	}
+	for _, name := range []string{"dofile", "loadfile", "load", "loadstring", "require", "module", "getfenv", "setfenv", "_printregs"} {
+		L.SetGlobal(name, lua.LNil)
+	}
+	osLib := L.GetGlobal("os").(*lua.LTable)
+	// Prune the original table as it is also referenced by the Lua registry.
+	var remove []lua.LValue
+	osLib.ForEach(func(key, value lua.LValue) {
+		if key.String() != "date" && key.String() != "time" {
+			remove = append(remove, key)
+		}
+	})
+	for _, key := range remove {
+		osLib.RawSet(key, lua.LNil)
+	}
+	return L
 }
