@@ -3,6 +3,7 @@ package agent
 import (
 	"bledom-controller/internal/ble"
 	"bledom-controller/internal/core"
+	"bledom-controller/internal/lua"
 
 	"testing"
 	"time"
@@ -31,5 +32,24 @@ func TestCompoundLightUpdate(t *testing.T) {
 	a.handleCommand(cmd)
 	if len(events) != 0 {
 		t.Fatal("stale command executed")
+	}
+}
+
+func TestPatternLoadRepliesToRequester(t *testing.T) {
+	dir := t.TempDir()
+	a := Agent{state: core.NewState(), luaEngine: lua.NewEngine(nil, dir, nil)}
+	if err := a.luaEngine.SavePatternCode("test.lua", "return 42"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	cmd := core.Command{Type: core.CmdGetPatternCode, Payload: map[string]any{"name": "test.lua"}, Reply: func(kind string, payload any) {
+		if kind != "pattern_code" {
+			t.Fatal(kind)
+		}
+		got = payload.(map[string]string)["code"]
+	}}
+	a.handleCommand(cmd)
+	if got != "return 42" {
+		t.Fatal("missing private response")
 	}
 }

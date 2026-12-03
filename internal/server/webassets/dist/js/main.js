@@ -39,6 +39,16 @@ document.addEventListener('DOMContentLoaded', () => {
     populateCronTimePickers();
     initPullToRefresh();
 
+    const login = document.getElementById('editorLogin');
+    const editor = document.querySelector('.pattern-editor-card');
+    login.addEventListener('submit', event => {
+        event.preventDefault();
+        if (socket?.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({type: 'unlockEditor', token: login.elements.editorToken.value}));
+        }
+        login.reset();
+    });
+
     function connect() {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${proto}//${window.location.host}/ws`;
@@ -56,6 +66,8 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
         socket.onclose = () => {
+            login.style.display = 'none';
+            editor.style.display = 'none';
             console.log('WebSocket connection closed. Retrying…');
             if (manualRefresh) {
                 setTimeout(connect, 150);
@@ -120,6 +132,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 case 'schedule_list': updateScheduleList(msg.payload); break;
                 case 'pattern_status': ui.patternStatus.textContent = msg.payload.running || 'Idle'; break;
 
+                case 'editor_access':
+                    login.style.display = msg.payload.available && !msg.payload.unlocked ? '' : 'none';
+                    editor.style.display = msg.payload.unlocked ? '' : 'none';
+                    if (msg.payload.unlocked) ui.codeEditor?.refresh();
+                    break;
+                case 'command_error':
+                    alert(msg.payload);
+                    break;
+                case 'pattern_saved':
+                    alert(`Pattern "${msg.payload}" saved.`);
+                    break;
+                case 'pattern_deleted':
+                    if (ui.editorFilename.value === msg.payload) ui.newPatternBtn.click();
+                    break;
                 case 'pattern_code':
                     ui.editorFilename.value = msg.payload.name;
                     ui.codeEditor.setValue(msg.payload.code);

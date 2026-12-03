@@ -188,7 +188,12 @@
                             </div>
                         </div>
                     </div>
-                    <div class="card pattern-editor-card">
+                    <form id="editorLogin" class="card" style="display:none">
+                        <label for="editorToken" class="field-label">Pattern editor token</label>
+                        <input id="editorToken" class="field-input" type="password" autocomplete="current-password" required>
+                        <button type="submit" class="btn btn-primary">Unlock editor</button>
+                    </form>
+                    <div class="card pattern-editor-card" style="display:none">
                         <h3 class="card-title"><span class="material-icons-round">edit</span> Edit Pattern</h3>
                         <div class="editor-top-row">
                             <div class="field-group editor-select">

@@ -56,10 +56,10 @@ The easiest way to run the BLEDOM Controller is with Docker and Docker Compose.
     ```sh
     docker compose up -d
     ```
-    The compose files mount `/var/run/dbus` from the host and set `DBUS_SYSTEM_BUS_ADDRESS`, which allows `tinygo/x/bluetooth` to use the host BlueZ daemon via D-Bus.
+    The example mounts the system D-Bus socket from the host and set `DBUS_SYSTEM_BUS_ADDRESS`, which allows `tinygo/x/bluetooth` to use the host BlueZ daemon via D-Bus.
 
 4.  **Access the Web UI:**
-    Open your web browser and navigate to `http://<your-host-ip>:8080`. The controller will automatically scan for and connect to your BLEDOM device.
+    Open your web browser and navigate to `http://<your-host-ip>:8080`. An empty `server.allowed_origins` accepts the browser origin matching the request scheme, host and port. Set an explicit list for a reverse proxy that terminates HTTPS. Existing configs with a localhost-only list need the LAN origin or an empty list. The controller will automatically scan for and connect to your BLEDOM device.
 
 ## Usage
 
@@ -70,6 +70,7 @@ The easiest way to run the BLEDOM Controller is with Docker and Docker Compose.
 ### Lua Patterns & Editor
 - **Run a Pattern:** Select a pattern from the "Lua Patterns" dropdown and click "Run Pattern".
 - **Stop a Pattern:** Click "Stop Pattern" to cancel the currently running script.
+- **Unlock the editor:** Set `server.editor_token` to a strong random secret in the agent config and restart. Enter the token in the Lua panel on each browser connection. An empty token disables remote code loading, saving and deletion. Use HTTPS when sending the token outside a trusted LAN.
 - **Edit a Pattern:**
     1. In the "Pattern Editor" section, select a file and click "Load".
     2. Make your changes in the code editor.

@@ -162,13 +162,11 @@ export function initEventListeners() {
             return;
         }
         deviceAPI.savePatternCode(filename, ui.codeEditor.getValue());
-        alert(`Pattern "${filename}" saved!`);
     });
     ui.deletePatternBtn.addEventListener('click', () => {
         const filename = ui.editorPatternSelector.value;
         if (filename && confirm(`Are you sure you want to permanently delete "${filename}"?`)) {
             deviceAPI.deletePattern(filename);
-            if (ui.editorFilename.value === filename) ui.newPatternBtn.click();
         }
     });
 

@@ -11,6 +11,7 @@ import (
 
 // ServerConfig - налаштування HTTP сервера
 type ServerConfig struct {
+	EditorToken    string   `json:"editor_token"`
 	Port           string   `json:"port"`
 	WebFilesDir    string   `json:"web_files_dir"`
 	StaticFilesDir string   `json:"static_files_dir"`
@@ -109,10 +110,6 @@ func (c *Config) setDefaults() {
 	if c.Server.WebFilesDir == "" {
 		c.Server.WebFilesDir = "./web"
 	}
-	if len(c.Server.AllowedOrigins) == 0 {
-		c.Server.AllowedOrigins = []string{"http://localhost:8080"}
-	}
-
 	// BLE Defaults
 	if len(c.BLE.DeviceNames) == 0 {
 		c.BLE.DeviceNames = []string{"ELK-BLEDOM   ", "BLEDOM"}

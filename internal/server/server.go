@@ -3,11 +3,13 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/pprof"
+	"net/url"
 	"strings"
 
 	"bledom-controller/internal/core"
@@ -24,6 +26,7 @@ type ClientConn interface {
 
 // incomingCommand represents the raw JSON structure of commands received via WebSockets.
 type incomingCommand struct {
+	Token   string                 `json:"token"`
 	Type    string                 `json:"type"`
 	Payload map[string]interface{} `json:"payload"`
 }
@@ -41,11 +44,12 @@ type Server struct {
 
 	webFilesDir    string
 	allowedOrigins []string
+	editorToken    string
 	upgrader       websocket.Upgrader
 }
 
 // NewServer creates and initializes a new Server instance.
-func NewServer(luaEngine *lua.Engine, eb *core.EventBus, st *core.State, sched *scheduler.Scheduler, cmdChan core.CommandChannel, port string, webFilesDir string, allowedOrigins []string, enablePprof bool) (*Server, error) {
+func NewServer(luaEngine *lua.Engine, eb *core.EventBus, st *core.State, sched *scheduler.Scheduler, cmdChan core.CommandChannel, port string, webFilesDir string, allowedOrigins []string, enablePprof bool, editorToken string) (*Server, error) {
 	hub := NewHub()
 	go hub.Run()
 
@@ -59,6 +63,7 @@ func NewServer(luaEngine *lua.Engine, eb *core.EventBus, st *core.State, sched *
 
 		webFilesDir:    webFilesDir,
 		allowedOrigins: allowedOrigins,
+		editorToken:    editorToken,
 	}
 
 	// Initialize WebSocket upgrader with standard buffers
@@ -66,11 +71,15 @@ func NewServer(luaEngine *lua.Engine, eb *core.EventBus, st *core.State, sched *
 		ReadBufferSize:  512,
 		WriteBufferSize: 512,
 		CheckOrigin: func(r *http.Request) bool {
-			if len(s.allowedOrigins) == 0 {
-				log.Println("[Server] Warning: WebSocket CheckOrigin is disabled (allowing all).")
-				return true
-			}
 			origin := r.Header.Get("Origin")
+			if len(s.allowedOrigins) == 0 {
+				scheme := "http"
+				if r.TLS != nil {
+					scheme = "https"
+				}
+				parsed, err := url.Parse(origin)
+				return err == nil && parsed.Scheme == scheme && strings.EqualFold(parsed.Host, r.Host) && parsed.User == nil && parsed.Path == "" && parsed.RawQuery == "" && parsed.Fragment == ""
+			}
 			for _, allowed := range s.allowedOrigins {
 				if strings.EqualFold(origin, allowed) {
 					return true
@@ -202,7 +211,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(NewMessage("schedule_list", s.scheduler.GetAll()))
 	}
 
+	_ = conn.WriteJSON(NewMessage("editor_access", map[string]bool{"available": s.editorToken != ""}))
 	s.Hub.register <- conn
+	unlocked := false
+	reply := func(kind string, payload any) {
+		s.Hub.broadcast <- delivery{target: conn, message: NewMessage(kind, payload)}
+	}
 
 	defer func() {
 		s.Hub.unregister <- conn
@@ -221,10 +235,24 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		switch core.CommandType(rawCmd.Type) {
+		case "unlockEditor":
+			unlocked = s.editorToken != "" && subtle.ConstantTimeCompare([]byte(rawCmd.Token), []byte(s.editorToken)) == 1
+			reply("editor_access", map[string]bool{"available": s.editorToken != "", "unlocked": unlocked})
+			if !unlocked {
+				reply("command_error", "Editor access denied")
+			}
+			continue
+		case core.CmdSavePatternCode, core.CmdGetPatternCode, core.CmdDeletePattern:
+			if !unlocked {
+				reply("command_error", "Unlock the pattern editor first")
+				continue
+			}
+		}
 		// Wrap as internal command and send to orchestrator
 		cmd := core.Command{
 			Type:    core.CommandType(rawCmd.Type),
-			Payload: rawCmd.Payload,
+			Payload: rawCmd.Payload, Reply: reply,
 		}
 
 		if s.commandChannel != nil {

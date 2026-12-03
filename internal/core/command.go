@@ -27,6 +27,7 @@ const (
 
 // Command is the envelope for incoming requests to change state or perform actions.
 type Command struct {
+	Reply   func(kind string, payload any) `json:"-"`
 	Type    CommandType
 	Payload map[string]interface{}
 }

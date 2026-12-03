@@ -79,6 +79,7 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		cfg.Server.WebFilesDir,
 		cfg.Server.AllowedOrigins,
 		cfg.Server.EnablePprof,
+		cfg.Server.EditorToken,
 	)
 	if err != nil {
 		return nil, err
@@ -192,6 +193,7 @@ func (a *Agent) handleCommand(cmd core.Command) {
 func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 	log.Printf("[Agent] Handling command: %s with payload: %v", cmd.Type, cmd.Payload)
 
+	var commandErr error
 	currentState := a.state.Clone()
 
 	switch cmd.Type {
@@ -383,44 +385,64 @@ func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 	case core.CmdGetPatternCode:
 		if name, ok := cmd.Payload["name"].(string); ok {
 			if content, err := a.luaEngine.GetPatternCode(name); err == nil {
-				if a.server != nil && a.server.Hub != nil {
-					a.server.Hub.Broadcast(server.NewMessage("pattern_code", map[string]string{"name": name, "code": content}))
+				if cmd.Reply != nil {
+					cmd.Reply("pattern_code", map[string]string{"name": name, "code": content})
 				}
 			} else {
-				log.Printf("[Agent] Error getting pattern code for '%s': %v", name, err)
+				commandErr = err
 			}
 		}
 
 	case core.CmdSavePatternCode:
 		name, nameOk := cmd.Payload["name"].(string)
 		code, codeOk := cmd.Payload["code"].(string)
-		if nameOk && codeOk {
-			if err := a.luaEngine.SavePatternCode(name, code); err != nil {
-				log.Printf("[Agent] Error saving pattern '%s': %v", name, err)
-			} else {
-				a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
-				patterns, _ := a.luaEngine.GetPatternList()
-				if a.server != nil && a.server.Hub != nil {
-					a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))
-				}
+		if !nameOk || !codeOk {
+			commandErr = fmt.Errorf("saving a pattern requires a filename and code")
+			break
+		}
+		if err := a.luaEngine.SavePatternCode(name, code); err != nil {
+			commandErr = err
+		} else {
+			a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
+			patterns, _ := a.luaEngine.GetPatternList()
+			if a.server != nil && a.server.Hub != nil {
+				a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))
 			}
 		}
 
 	case core.CmdDeletePattern:
-		if name, ok := cmd.Payload["name"].(string); ok {
-			if err := a.luaEngine.DeletePattern(name); err != nil {
-				log.Printf("[Agent] Error deleting pattern '%s': %v", name, err)
-			} else {
-				a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
-				patterns, _ := a.luaEngine.GetPatternList()
-				if a.server != nil && a.server.Hub != nil {
-					a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))
-				}
+		name, ok := cmd.Payload["name"].(string)
+		if !ok {
+			commandErr = fmt.Errorf("deleting a pattern requires a filename")
+			break
+		}
+		if err := a.luaEngine.DeletePattern(name); err != nil {
+			commandErr = err
+		} else {
+			a.eventBus.Publish(core.Event{Type: "CatalogChanged"})
+			patterns, _ := a.luaEngine.GetPatternList()
+			if a.server != nil && a.server.Hub != nil {
+				a.server.Hub.Broadcast(server.NewMessage("pattern_list", patterns))
 			}
 		}
 
 	default:
 		log.Printf("[Agent] Unknown command type: %s", cmd.Type)
+	}
+	if commandErr != nil {
+		log.Printf("[Agent] %s failed: %v", cmd.Type, commandErr)
+		if cmd.Reply != nil {
+			cmd.Reply("command_error", commandErr.Error())
+		}
+		return
+	}
+	if cmd.Reply != nil {
+		switch cmd.Type {
+		case core.CmdSavePatternCode:
+			cmd.Reply("pattern_saved", cmd.Payload["name"])
+		case core.CmdDeletePattern:
+			cmd.Reply("pattern_deleted", cmd.Payload["name"])
+		}
 	}
 }
 

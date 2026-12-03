@@ -3,9 +3,8 @@
     "port": "8080",
     "web_files_dir": "./web",
     "enable_pprof": false,
-    "allowed_origins": [
-      "http://localhost:8080"
-    ]
+    "allowed_origins": [],
+    "editor_token": ""
   },
   "ble": {
     "device_names": [

@@ -3,15 +3,17 @@ services:
   bledom-controller:
     image: ghcr.io/azaone/bledom-controller:latest
     container_name: bledom-controller
-    privileged: true
+    ports:
+      - "8080:8080"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     volumes:
-      - /var/run/dbus:/var/run/dbus:ro
+      - /var/run/dbus/system_bus_socket:/var/run/dbus/system_bus_socket:ro
       - ./patterns:/app/patterns
       - ./schedules.json:/app/schedules.json
-      - ./config.json:/app/config.json
+      - ./config.json:/app/config.json:ro
       - /etc/timezone:/etc/timezone:ro
       - /etc/localtime:/etc/localtime:ro
-    cap_add:
-      - NET_ADMIN
-      - SYS_ADMIN
