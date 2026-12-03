@@ -10,6 +10,7 @@ import {
     populateCronTimePickers,
     updatePatternLists,
     updateScheduleList,
+    clearScheduleEditMode,
     initDarkMode,
     initNavigation,
     initSidebarToggle,
@@ -139,6 +140,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     break;
                 case 'command_error':
                     alert(msg.payload);
+                    break;
+                case 'schedule_updated':
+                    if (String(ui.scheduleEditId) === String(msg.payload)) clearScheduleEditMode();
                     break;
                 case 'pattern_saved':
                     alert(`Pattern "${msg.payload}" saved.`);

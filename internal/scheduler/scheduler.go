@@ -2,8 +2,11 @@ package scheduler
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -45,12 +48,16 @@ type Scheduler struct {
 	mu             sync.RWMutex
 	schedulesFile  string
 	onChange       func()
+	onError        func(error)
+	jobs           map[cron.EntryID]cron.EntryID
+	nextID         cron.EntryID
 }
 
 // NewScheduler creates and loads a scheduler.
 func NewScheduler(cmdChan core.CommandChannel, schedulesFile string) *Scheduler {
 	s := &Scheduler{
 		cron:           cron.New(),
+		jobs:           make(map[cron.EntryID]cron.EntryID),
 		store:          make(map[cron.EntryID]ScheduleEntry),
 		commandChannel: cmdChan,
 		schedulesFile:  schedulesFile,
@@ -64,6 +71,9 @@ func (s *Scheduler) SetOnChange(fn func()) {
 	s.onChange = fn
 }
 
+// SetOnError reports persistence failures during automatic runs.
+func (s *Scheduler) SetOnError(fn func(error)) { s.onError = fn }
+
 // Start begins the cron job ticker.
 func (s *Scheduler) Start() {
 	s.cron.Start()
@@ -76,120 +86,103 @@ func (s *Scheduler) Stop() {
 	log.Println("Cron scheduler stopped.")
 }
 
-// Add creates a new cron job.
-func (s *Scheduler) Add(spec, command string) {
+// change persists the candidate state before exposing it to cron or clients.
+func (s *Scheduler) change(edit func(map[cron.EntryID]ScheduleEntry) error) error {
 	s.mu.Lock()
-	entry := ScheduleEntry{Spec: spec, Command: command, Enabled: true}
-	id, err := s.addJobLocked(entry)
-	if err != nil {
+	next := maps.Clone(s.store)
+	if err := edit(next); err != nil {
 		s.mu.Unlock()
-		log.Printf("Error adding schedule '%s' '%s': %v", spec, command, err)
-		return
+		return err
 	}
-	s.save()
-	s.mu.Unlock()
-	log.Printf("Added schedule (ID %d): %s -> %s", id, spec, command)
-	s.notifyChange()
-}
-
-// Remove deletes a cron job.
-func (s *Scheduler) Remove(id int) {
-	s.mu.Lock()
-
-	entryID := cron.EntryID(id)
-	s.cron.Remove(entryID)
-	delete(s.store, entryID)
-	s.save()
-	s.mu.Unlock()
-	log.Printf("Removed schedule (ID %d)", id)
-	s.notifyChange()
-}
-
-// Update modifies an existing schedule by removing and re-adding it.
-func (s *Scheduler) Update(id int, spec, command string) {
-	entryID := cron.EntryID(id)
-
-	s.mu.Lock()
-	entry, ok := s.store[entryID]
-	if !ok {
+	if err := s.save(next); err != nil {
 		s.mu.Unlock()
-		log.Printf("Schedule (ID %d) not found for update.", id)
-		return
+		return fmt.Errorf("save schedules: %w", err)
 	}
-
-	newEntry := ScheduleEntry{
-		Spec:    spec,
-		Command: command,
-		Enabled: entry.Enabled,
-		LastRun: "",
-	}
-
-	newID, err := s.addJobLocked(newEntry)
-	if err != nil {
-		s.mu.Unlock()
-		log.Printf("Error updating schedule '%s' '%s': %v", spec, command, err)
-		return
-	}
-
-	s.cron.Remove(entryID)
-	delete(s.store, entryID)
-	s.save()
-	s.mu.Unlock()
-
-	log.Printf("Updated schedule (ID %d -> %d): %s -> %s", id, newID, spec, command)
-	s.notifyChange()
-}
-
-// SetEnabled toggles a schedule on or off without removing it.
-func (s *Scheduler) SetEnabled(id int, enabled bool) {
-	entryID := cron.EntryID(id)
-	s.mu.Lock()
-	entry, ok := s.store[entryID]
-	if !ok {
-		s.mu.Unlock()
-		log.Printf("Schedule (ID %d) not found for enable toggle.", id)
-		return
-	}
-	entry.Enabled = enabled
-	s.store[entryID] = entry
-	s.save()
-	s.mu.Unlock()
-	log.Printf("Set schedule (ID %d) enabled=%v", id, enabled)
-	s.notifyChange()
-}
-
-// SetAllEnabled toggles all schedules.
-func (s *Scheduler) SetAllEnabled(enabled bool) {
-	s.mu.Lock()
-	changed := false
-	for id, entry := range s.store {
-		if entry.Enabled != enabled {
-			entry.Enabled = enabled
-			s.store[id] = entry
-			changed = true
+	for id, old := range s.store {
+		if entry, ok := next[id]; !ok || entry.Spec != old.Spec {
+			s.cron.Remove(s.jobs[id])
+			delete(s.jobs, id)
 		}
 	}
-	if changed {
-		s.save()
+	s.store = next
+	for id, entry := range next {
+		if _, ok := s.jobs[id]; !ok {
+			s.install(id, entry)
+		}
 	}
 	s.mu.Unlock()
-	if changed {
-		log.Printf("Set all schedules enabled=%v", enabled)
-		s.notifyChange()
-	}
+	s.notifyChange()
+	return nil
 }
 
-// RunNow executes a schedule immediately.
-func (s *Scheduler) RunNow(id int) {
-	entryID := cron.EntryID(id)
-	s.mu.RLock()
-	entry, ok := s.store[entryID]
-	s.mu.RUnlock()
-	if !ok {
-		log.Printf("Schedule (ID %d) not found for run now.", id)
-		return
+func (s *Scheduler) Add(spec, command string) error {
+	if err := validate(spec, command); err != nil {
+		return err
 	}
-	s.execute(entryID, entry.Command, true)
+	return s.change(func(next map[cron.EntryID]ScheduleEntry) error {
+		s.nextID++
+		next[s.nextID] = ScheduleEntry{Spec: spec, Command: command, Enabled: true}
+		return nil
+	})
+}
+
+func (s *Scheduler) Update(id int, spec, command string) error {
+	if err := validate(spec, command); err != nil {
+		return err
+	}
+	return s.change(func(next map[cron.EntryID]ScheduleEntry) error {
+		key := cron.EntryID(id)
+		old, ok := next[key]
+		if !ok {
+			return fmt.Errorf("unknown schedule %d", id)
+		}
+		next[key] = ScheduleEntry{Spec: spec, Command: command, Enabled: old.Enabled}
+		return nil
+	})
+}
+
+func (s *Scheduler) Remove(id int) error {
+	return s.change(func(next map[cron.EntryID]ScheduleEntry) error {
+		key := cron.EntryID(id)
+		if _, ok := next[key]; !ok {
+			return fmt.Errorf("unknown schedule %d", id)
+		}
+		delete(next, key)
+		return nil
+	})
+}
+
+func (s *Scheduler) SetEnabled(id int, enabled bool) error {
+	return s.change(func(next map[cron.EntryID]ScheduleEntry) error {
+		key := cron.EntryID(id)
+		entry, ok := next[key]
+		if !ok {
+			return fmt.Errorf("unknown schedule %d", id)
+		}
+		if enabled {
+			if _, err := parseCommand(entry.Command); err != nil {
+				return err
+			}
+		}
+		entry.Enabled = enabled
+		next[key] = entry
+		return nil
+	})
+}
+
+func (s *Scheduler) SetAllEnabled(enabled bool) error {
+	return s.change(func(next map[cron.EntryID]ScheduleEntry) error {
+		for id, entry := range next {
+			if enabled {
+				if _, err := parseCommand(entry.Command); err != nil {
+					return err
+				}
+			}
+			entry.Enabled = enabled
+			next[id] = entry
+		}
+		return nil
+	})
 }
 
 // GetAll returns a copy of the current schedules in a thread-safe way.
@@ -205,7 +198,7 @@ func (s *Scheduler) GetAll() map[cron.EntryID]ScheduleView {
 			LastRun: entry.LastRun,
 		}
 		if entry.Enabled {
-			cronEntry := s.cron.Entry(id)
+			cronEntry := s.cron.Entry(s.jobs[id])
 			if !cronEntry.Next.IsZero() {
 				view.NextRun = cronEntry.Next.Local().Format(time.RFC3339)
 			}
@@ -215,66 +208,83 @@ func (s *Scheduler) GetAll() map[cron.EntryID]ScheduleView {
 	return newMap
 }
 
-func (s *Scheduler) execute(id cron.EntryID, command string, force bool) {
-	if !force {
-		s.mu.RLock()
-		entry, ok := s.store[id]
-		s.mu.RUnlock()
-		if !ok || !entry.Enabled {
-			return
-		}
-	}
-
-	now := time.Now().Local().Format(time.RFC3339)
-	s.mu.Lock()
-	if entry, ok := s.store[id]; ok {
-		entry.LastRun = now
-		s.store[id] = entry
-		s.save()
-	}
-	s.mu.Unlock()
-	s.notifyChange()
-
-	log.Printf("Executing scheduled command: %s", command)
+func parseCommand(command string) (core.Command, error) {
 	parts := strings.Fields(command)
-	if len(parts) == 0 {
-		return
+	if len(parts) == 2 && parts[0] == "power" && (parts[1] == "on" || parts[1] == "off") {
+		return core.Command{Type: core.CmdSetPower, Payload: map[string]any{"isOn": parts[1] == "on"}}, nil
 	}
-	switch parts[0] {
-	case "power":
-		if len(parts) > 1 && parts[1] == "on" {
-			s.commandChannel <- core.Command{Type: core.CmdSetPower, Payload: map[string]interface{}{"isOn": true}}
-		} else {
-			s.commandChannel <- core.Command{Type: core.CmdSetPower, Payload: map[string]interface{}{"isOn": false}}
+	if len(parts) > 1 && parts[0] == "pattern" {
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(command), "pattern"))
+		if filepath.Base(name) == name && strings.HasSuffix(name, ".lua") && name != ".lua" && !strings.Contains(name, "..") {
+			return core.Command{Type: core.CmdRunPattern, Payload: map[string]any{"name": name}}, nil
 		}
-	case "pattern":
-		if len(parts) > 1 {
-			s.commandChannel <- core.Command{Type: core.CmdRunPattern, Payload: map[string]interface{}{"name": parts[1]}}
-		}
-	case "lua":
-		// LUA dynamic execute disabled in schedule to pure command struct mappings.
-		// It could be re-implemented similarly if there's a CmdExecuteLua type.
-		log.Printf("Lua dynamic code from schedule is deprecated via pure commands: %s", command)
 	}
+	return core.Command{}, fmt.Errorf("use power on, power off, or pattern <filename.lua>")
 }
 
-func (s *Scheduler) save() {
-	fileStore := make(map[cron.EntryID]scheduleFileEntry)
-	for id, entry := range s.store {
-		enabled := entry.Enabled
-		fileStore[id] = scheduleFileEntry{
-			Spec:    entry.Spec,
-			Command: entry.Command,
-			Enabled: &enabled,
-			LastRun: entry.LastRun,
+func validate(spec, command string) error {
+	if _, err := cron.ParseStandard(spec); err != nil {
+		return err
+	}
+	_, err := parseCommand(command)
+	return err
+}
+
+// RunNow returns the command for the agent to dispatch on its current goroutine.
+func (s *Scheduler) RunNow(id int) (core.Command, error) {
+	return s.prepareRun(cron.EntryID(id), true)
+}
+
+func (s *Scheduler) prepareRun(id cron.EntryID, force bool) (core.Command, error) {
+	var cmd core.Command
+	s.mu.Lock()
+	entry, ok := s.store[id]
+	if !ok || (!force && !entry.Enabled) {
+		s.mu.Unlock()
+		if force {
+			return cmd, fmt.Errorf("unknown schedule %d", id)
 		}
+		return cmd, nil
 	}
-	data, err := json.MarshalIndent(fileStore, "", "  ")
+	cmd, err := parseCommand(entry.Command)
 	if err != nil {
-		log.Printf("Error marshalling schedules: %v", err)
-		return
+		s.mu.Unlock()
+		return core.Command{}, err
 	}
-	os.WriteFile(s.schedulesFile, data, 0644)
+	next := maps.Clone(s.store)
+	entry.LastRun = time.Now().Format(time.RFC3339)
+	next[id] = entry
+	if err := s.save(next); err != nil {
+		s.mu.Unlock()
+		return cmd, fmt.Errorf("schedule %d dispatched, saving last run failed: %w", id, err)
+	}
+	s.store = next
+	s.mu.Unlock()
+	s.notifyChange()
+	return cmd, nil
+}
+
+func (s *Scheduler) save(entries map[cron.EntryID]ScheduleEntry) error {
+	data, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(s.schedulesFile), ".schedules-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), s.schedulesFile)
 }
 
 func (s *Scheduler) load() {
@@ -297,7 +307,10 @@ func (s *Scheduler) load() {
 	}
 
 	log.Printf("Loading %d schedules from file '%s'...", len(tempStore), s.schedulesFile)
-	for _, entry := range tempStore {
+	for id, entry := range tempStore {
+		if id > s.nextID {
+			s.nextID = id
+		}
 		jobEntry := entry
 		enabled := true
 		if jobEntry.Enabled != nil {
@@ -309,21 +322,34 @@ func (s *Scheduler) load() {
 			Enabled: enabled,
 			LastRun: jobEntry.LastRun,
 		}
-		if _, err := s.addJobLocked(storeEntry); err != nil {
+		if _, err := cron.ParseStandard(storeEntry.Spec); err != nil {
 			log.Printf("Error re-adding schedule from file: %v", err)
 			continue
 		}
+		if _, err := parseCommand(storeEntry.Command); err != nil {
+			log.Printf("Pausing schedule %d: %v", id, err)
+			storeEntry.Enabled = false
+		}
+		s.store[id] = storeEntry
+		s.install(id, storeEntry)
 	}
 }
 
-func (s *Scheduler) addJobLocked(entry ScheduleEntry) (cron.EntryID, error) {
-	var entryID cron.EntryID
-	entryID, err := s.cron.AddFunc(entry.Spec, func() { s.execute(entryID, entry.Command, false) })
-	if err != nil {
-		return 0, err
-	}
-	s.store[entryID] = entry
-	return entryID, nil
+// All entries are validated before reaching install.
+func (s *Scheduler) install(id cron.EntryID, entry ScheduleEntry) {
+	schedule, _ := cron.ParseStandard(entry.Spec)
+	s.jobs[id] = s.cron.Schedule(schedule, cron.FuncJob(func() {
+		cmd, err := s.prepareRun(id, false)
+		if err != nil {
+			log.Printf("Schedule %d: %v", id, err)
+			if s.onError != nil {
+				s.onError(err)
+			}
+		}
+		if cmd.Type != "" {
+			s.commandChannel <- cmd
+		}
+	}))
 }
 
 func (s *Scheduler) notifyChange() {

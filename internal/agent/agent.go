@@ -92,6 +92,8 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		}
 	})
 
+	a.scheduler.SetOnError(func(err error) { a.server.Hub.Broadcast(server.NewMessage("command_error", err.Error())) })
+
 	// Create MQTT Client (optional)
 	a.mqttClient = mqtt.NewClient(cfg, a.eventBus, a.state, a.commandChannel, a.luaEngine.GetPatternList)
 
@@ -347,7 +349,7 @@ func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 		if v, ok := cmd.Payload["command"].(string); ok {
 			command = v
 		}
-		a.scheduler.Add(spec, command)
+		commandErr = a.scheduler.Add(spec, command)
 	case core.CmdUpdateSchedule:
 		spec, command := "", ""
 		if v, ok := cmd.Payload["spec"].(string); ok {
@@ -357,29 +359,35 @@ func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 			command = v
 		}
 		if id, ok := parseScheduleID(cmd.Payload); ok {
-			a.scheduler.Update(id, spec, command)
+			commandErr = a.scheduler.Update(id, spec, command)
+		} else {
+			commandErr = fmt.Errorf("invalid schedule ID")
 		}
 
 	case core.CmdRemoveSchedule:
 		if id, ok := parseScheduleID(cmd.Payload); ok {
-			a.scheduler.Remove(id)
+			commandErr = a.scheduler.Remove(id)
 		}
 
 	case core.CmdRunScheduleNow:
 		if id, ok := parseScheduleID(cmd.Payload); ok {
-			a.scheduler.RunNow(id)
+			var next core.Command
+			next, commandErr = a.scheduler.RunNow(id)
+			if next.Type != "" {
+				a.handleCommand(next)
+			}
 		}
 
 	case core.CmdSetScheduleEnabled:
 		if id, ok := parseScheduleID(cmd.Payload); ok {
 			if enabled, ok := cmd.Payload["enabled"].(bool); ok {
-				a.scheduler.SetEnabled(id, enabled)
+				commandErr = a.scheduler.SetEnabled(id, enabled)
 			}
 		}
 
 	case core.CmdSetAllSchedules:
 		if enabled, ok := cmd.Payload["enabled"].(bool); ok {
-			a.scheduler.SetAllEnabled(enabled)
+			commandErr = a.scheduler.SetAllEnabled(enabled)
 		}
 
 	case core.CmdGetPatternCode:
@@ -438,6 +446,8 @@ func (a *Agent) applyCommand(cmd core.Command, intermediate bool) {
 	}
 	if cmd.Reply != nil {
 		switch cmd.Type {
+		case core.CmdUpdateSchedule:
+			cmd.Reply("schedule_updated", cmd.Payload["id"])
 		case core.CmdSavePatternCode:
 			cmd.Reply("pattern_saved", cmd.Payload["name"])
 		case core.CmdDeletePattern:

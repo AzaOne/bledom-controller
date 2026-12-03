@@ -41,11 +41,12 @@ The easiest way to run the BLEDOM Controller is with Docker and Docker Compose.
     cd bledom-controller
     ```
 
-2.  **Review Configuration (Optional):**
+2.  **Prepare configuration and data:**
     - Copy `config.json.example` to `config.json` and edit it to configure your MQTT broker settings and Home Assistant discovery (enabled by default).
     - Set `server.enable_pprof` to `true` when you need runtime profiling endpoints (`/debug/pprof/*`).
     - The `patterns/` directory contains your Lua scripts. You can add your own `.lua` files here before starting.
-    - Copy `schedules.json.example` to `schedules.json` to store your cron schedules. You can pre-configure it or manage schedules through the UI.
+    - Create the writable directory with `mkdir -p data`. The example config stores schedules in `data/schedules.json`. To migrate an existing installation, copy your existing schedules there, set `schedules_file` to `data/schedules.json`, and mount the directory as in the updated Compose example. The scheduler saves by atomically replacing the file. A single-file bind mount cannot be replaced.
+    - For a preconfigured schedule on a fresh installation, copy `schedules.json.example` to `data/schedules.json`.
 
 3.  **Run with Docker Compose:**
     First, create your own `compose.yml` file from the example:
@@ -77,14 +78,13 @@ The easiest way to run the BLEDOM Controller is with Docker and Docker Compose.
     3. To save, ensure the filename is correct and click "Save Pattern". To create a new file, change the filename to something new before saving.
 
 ### Scheduler (Agent)
-The scheduler uses standard cron syntax to automate tasks.
+The scheduler uses standard cron syntax to automate tasks. Older entries with unsupported commands are paused on load and remain available for editing.
 
 - **Cron Syntax:** `MINUTE HOUR DAY-OF-MONTH MONTH DAY-OF-WEEK`
   - Use [crontab.guru](https://crontab.guru/) to easily build expressions.
 - **Available Commands:**
     - `power on` / `power off`: Turns the lights on or off.
     - `pattern [filename.lua]`: Runs a specific Lua pattern file. Example: `pattern sunrise.lua`.
-    - `lua [lua_code]`: Executes a single line of Lua code. Example: `lua set_color(255, 100, 0)`.
 
 ### MQTT and Home Assistant
 

@@ -13,7 +13,7 @@ services:
     volumes:
       - /var/run/dbus/system_bus_socket:/var/run/dbus/system_bus_socket:ro
       - ./patterns:/app/patterns
-      - ./schedules.json:/app/schedules.json
+      - ./data:/app/data
       - ./config.json:/app/config.json:ro
       - /etc/timezone:/etc/timezone:ro
       - /etc/localtime:/etc/localtime:ro

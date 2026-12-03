@@ -179,7 +179,6 @@ export function initEventListeners() {
             const command = ui.scheduleCommand.value.trim();
             if (!spec || !command) { alert('Please provide both a cron spec and a command.'); return; }
             deviceAPI.updateSchedule(ui.scheduleEditId, spec, command);
-            clearScheduleEditMode();
             return;
         }
 
@@ -288,7 +287,6 @@ export function initEventListeners() {
             if (btn.classList.contains('remove-schedule-btn')) {
                 if (confirm('Remove this schedule?')) {
                     deviceAPI.removeSchedule(id);
-                    if (ui.scheduleEditId && String(ui.scheduleEditId) === String(id)) clearScheduleEditMode();
                 }
                 return;
             }
@@ -310,7 +308,9 @@ export function initEventListeners() {
             if (!input || !input.classList.contains('schedule-toggle-input')) return;
             const id = input.dataset.id;
             if (!id) return;
-            deviceAPI.setScheduleEnabled(id, input.checked);
+            const enabled = input.checked;
+            input.checked = !enabled;
+            deviceAPI.setScheduleEnabled(id, enabled);
         });
     }
 

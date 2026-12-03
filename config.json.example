@@ -31,5 +31,5 @@
     "ha_discovery_prefix": "homeassistant"
   },
   "patterns_dir": "patterns",
-  "schedules_file": "schedules.json"
+  "schedules_file": "data/schedules.json"
 }
